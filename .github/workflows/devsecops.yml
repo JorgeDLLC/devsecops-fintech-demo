@@ -1,0 +1,89 @@
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: ["main", "develop"]
+  pull_request:
+    branches: ["main", "develop"]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  build-test-sec:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements*.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies (pinned)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install bandit pip-audit
+
+      - name: Unit tests
+        run: |
+          pip install -r requirements-dev.txt || true
+          pytest -q --maxfail=1 --disable-warnings --junitxml=reports/junit.xml
+
+      - name: SAST (Bandit)
+        run: |
+          mkdir -p reports
+          bandit -r src -f sarif -o reports/bandit.sarif || true
+
+      - name: SCA (pip-audit)
+        run: |
+          pip-audit -r requirements.txt -f json -o reports/pip-audit.json || true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        run: |
+          docker build -t app-sec:ci .
+
+      - name: Trivy scan (image)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: 'app-sec:ci'
+          format: 'sarif'
+          output: 'reports/trivy-image.sarif'
+          exit-code: '0'
+          vuln-type: 'os,library'
+          ignore-unfixed: true
+
+      - name: Trivy scan (filesystem)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'reports/trivy-fs.sarif'
+          exit-code: '0'
+
+      - name: Quality Gate (fail on High/Critical)
+        run: |
+          python scripts/quality_gate.py reports/pip-audit.json reports/trivy-image.sarif reports/trivy-fs.sarif
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: reports/*
